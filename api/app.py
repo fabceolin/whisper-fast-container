@@ -1,0 +1,182 @@
+"""Thin HTTP front-end for the whisper-fast batch Job.
+
+POST an audio/video file to /v1/transcribe; this creates a Kubernetes Job
+identical in shape to the one templated by
+charts/whisper-fast/templates/job.yaml, waits for it to finish, and returns
+the transcript the upstream script writes next to the input file (note the
+convention: foo.m4a -> foo.m4a.txt, appending rather than replacing the
+extension).
+"""
+import os
+import shutil
+import time
+import uuid
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi.responses import PlainTextResponse
+from kubernetes import client, config
+
+NAMESPACE = os.environ.get("FAST_NAMESPACE", "default")
+IMAGE = os.environ["FAST_IMAGE"]
+RUNTIME_CLASS = os.environ.get("FAST_RUNTIME_CLASS", "nvidia")
+GPU_COUNT = os.environ.get("FAST_GPU_COUNT", "1")
+GPU_RESOURCE_NAME = os.environ.get("FAST_GPU_RESOURCE_NAME", "nvidia.com/gpu")
+HOST_DATA_DIR = os.environ["FAST_HOST_DATA_DIR"]
+HOST_CACHE_DIR = os.environ["FAST_HOST_CACHE_DIR"]
+DEFAULT_MODEL = os.environ.get("FAST_MODEL", "medium")
+DEFAULT_LANGUAGE = os.environ.get("FAST_LANGUAGE", "pt")
+DEFAULT_BEAM_SIZE = os.environ.get("FAST_BEAM_SIZE", "5")
+DEFAULT_VAD_MIN_SILENCE_MS = os.environ.get("FAST_VAD_MIN_SILENCE_MS", "500")
+JOB_TTL_SECONDS = int(os.environ.get("FAST_JOB_TTL_SECONDS", "600"))
+JOB_ACTIVE_DEADLINE = int(os.environ.get("FAST_JOB_ACTIVE_DEADLINE", "3600"))
+POLL_TIMEOUT_SECONDS = int(os.environ.get("FAST_POLL_TIMEOUT_SECONDS", "3600"))
+API_KEY = os.environ.get("FAST_API_KEY", "")
+
+DATA_DIR = Path("/data")
+
+config.load_incluster_config()
+batch_v1 = client.BatchV1Api()
+
+app = FastAPI(title="whisper-fast-api")
+
+
+class JobFailed(Exception):
+    pass
+
+
+class JobTimeout(Exception):
+    pass
+
+
+def check_api_key(x_api_key: Optional[str]):
+    if API_KEY and x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="invalid or missing X-API-Key")
+
+
+def build_job(
+    request_id: str, input_name: str, model: str, language: str, beam_size: int, vad_min_silence_ms: int
+):
+    args = ["--audio", f"/data/api-{request_id}/{input_name}", "--model", model, "--device", "cuda"]
+    if language and language != "auto":
+        args += ["--language", language]
+    args += ["--beam-size", str(beam_size), "--vad-min-silence-ms", str(vad_min_silence_ms)]
+
+    container = client.V1Container(
+        name="whisper-fast",
+        image=IMAGE,
+        image_pull_policy="IfNotPresent",
+        args=args,
+        resources=client.V1ResourceRequirements(limits={GPU_RESOURCE_NAME: GPU_COUNT}),
+        volume_mounts=[
+            client.V1VolumeMount(name="data", mount_path="/data"),
+            client.V1VolumeMount(name="cache", mount_path="/root/.cache"),
+        ],
+    )
+
+    pod_spec = client.V1PodSpec(
+        restart_policy="Never",
+        runtime_class_name=RUNTIME_CLASS,
+        containers=[container],
+        volumes=[
+            client.V1Volume(
+                name="data",
+                host_path=client.V1HostPathVolumeSource(path=HOST_DATA_DIR, type="Directory"),
+            ),
+            client.V1Volume(
+                name="cache",
+                host_path=client.V1HostPathVolumeSource(path=HOST_CACHE_DIR, type="DirectoryOrCreate"),
+            ),
+        ],
+    )
+    job_name = f"fast-api-{request_id}"
+    job = client.V1Job(
+        metadata=client.V1ObjectMeta(
+            name=job_name,
+            labels={"app.kubernetes.io/name": "whisper-fast-api-job"},
+        ),
+        spec=client.V1JobSpec(
+            backoff_limit=0,
+            ttl_seconds_after_finished=JOB_TTL_SECONDS,
+            active_deadline_seconds=JOB_ACTIVE_DEADLINE,
+            template=client.V1PodTemplateSpec(
+                metadata=client.V1ObjectMeta(
+                    labels={"app.kubernetes.io/name": "whisper-fast-api-job"}
+                ),
+                spec=pod_spec,
+            ),
+        ),
+    )
+    return job, job_name
+
+
+def wait_for_job(job_name: str, timeout: int = POLL_TIMEOUT_SECONDS, interval: float = 2.0):
+    start = time.time()
+    while time.time() - start < timeout:
+        status = batch_v1.read_namespaced_job_status(name=job_name, namespace=NAMESPACE).status
+        if status.succeeded:
+            return
+        if status.failed:
+            raise JobFailed(f"job {job_name} failed")
+        time.sleep(interval)
+    raise JobTimeout(f"job {job_name} timed out after {timeout}s")
+
+
+def cleanup_job(job_name: str):
+    try:
+        batch_v1.delete_namespaced_job(
+            name=job_name,
+            namespace=NAMESPACE,
+            body=client.V1DeleteOptions(propagation_policy="Background"),
+        )
+    except client.exceptions.ApiException:
+        pass
+
+
+@app.get("/v1/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/v1/transcribe")
+def transcribe(
+    file: UploadFile = File(...),
+    model: str = Query(DEFAULT_MODEL),
+    language: str = Query(DEFAULT_LANGUAGE),
+    beam_size: int = Query(int(DEFAULT_BEAM_SIZE), ge=1, le=10),
+    vad_min_silence_ms: int = Query(int(DEFAULT_VAD_MIN_SILENCE_MS), ge=0),
+    x_api_key: Optional[str] = Header(default=None),
+):
+    check_api_key(x_api_key)
+
+    request_id = uuid.uuid4().hex[:12]
+    input_name = file.filename or "input.wav"
+    work_dir = DATA_DIR / f"api-{request_id}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    input_path = work_dir / input_name
+    with input_path.open("wb") as f:
+        shutil.copyfileobj(file.file, f)
+
+    job_manifest, job_name = build_job(request_id, input_name, model, language, beam_size, vad_min_silence_ms)
+
+    try:
+        batch_v1.create_namespaced_job(namespace=NAMESPACE, body=job_manifest)
+        wait_for_job(job_name)
+
+        out_path = work_dir / f"{input_name}.txt"
+        if not out_path.exists():
+            raise HTTPException(500, "job completed but produced no output")
+
+        text = out_path.read_text(encoding="utf-8")
+        return PlainTextResponse(
+            text, media_type="text/plain", headers={"X-Request-Id": request_id}
+        )
+    except JobFailed as e:
+        raise HTTPException(502, f"transcription job failed: {e}")
+    except JobTimeout as e:
+        raise HTTPException(504, str(e))
+    finally:
+        cleanup_job(job_name)
+        shutil.rmtree(work_dir, ignore_errors=True)

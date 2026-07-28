@@ -1,0 +1,68 @@
+# whisper-fast Helm chart
+
+Runs [whisper-fast-container](https://github.com/fabceolin/whisper-fast-container) (faster-whisper
+transcription, no diarization) as a Kubernetes `Job` on k3s — same pattern as
+[unlimited-ocr-container](https://github.com/fabceolin/unlimited-ocr-container) and
+[whisper-diarization-container](https://github.com/fabceolin/whisper-diarization-container): one
+Job per file, 1 GPU per Job, `hostPath` storage.
+
+Reuses whatever `nvidia-device-plugin` pool is already installed on the cluster — no separate
+device plugin here.
+
+## 1. One-time: host directories
+
+```bash
+sudo mkdir -p /srv/whisper-fast/{data,cache}
+sudo chmod -R 777 /srv/whisper-fast
+```
+
+`data` is read-write: holds the input file AND the `.txt` output written next to it (note: the
+upstream script *appends* `.txt` rather than replacing the extension, e.g. `meeting.m4a` ->
+`meeting.m4a.txt`). `cache` persists Hugging Face model downloads (CTranslate2-converted Whisper
+models) across runs.
+
+## 2. Per file: run the Job
+
+```bash
+cp meeting.m4a /srv/whisper-fast/data/
+helm install fast-meeting1 ./charts/whisper-fast -n whisper-fast --create-namespace \
+  --set transcribe.input=meeting.m4a
+
+kubectl logs -f job/fast-meeting1-fast -n whisper-fast
+```
+
+Result lands in `/srv/whisper-fast/data/meeting.m4a.txt`. Each file should use its own Helm release
+name; `helm uninstall` removes the finished Job (files on disk are untouched).
+
+See `values.yaml` for all knobs (model size, language, beam size, VAD sensitivity, resource limits).
+
+## Optional: HTTP API
+
+A thin FastAPI front-end that accepts an audio/video file over HTTP, submits a Job identical in
+shape to the one above per request, waits for it, and returns the transcript.
+
+Build and import the image once:
+
+```bash
+docker build -f api/Dockerfile -t whisper-fast-api:local .
+docker save whisper-fast-api:local | sudo k3s ctr images import -
+```
+
+Install as its own release, `job.enabled=false` since this release only runs the API:
+
+```bash
+helm install fast-api ./charts/whisper-fast -n whisper-fast --create-namespace \
+  --set api.enabled=true \
+  --set job.enabled=false
+```
+
+Call it:
+
+```bash
+kubectl port-forward -n whisper-fast svc/fast-api-api 8080:80 &
+curl -F file=@meeting.m4a "http://localhost:8080/v1/transcribe" -o meeting.txt
+```
+
+`--set api.apiKey=<secret>` gates requests behind a required `X-API-Key` header. Query params
+(`model`, `language`, `beam_size`, `vad_min_silence_ms`) override the chart's `transcribe.*`
+defaults per request.

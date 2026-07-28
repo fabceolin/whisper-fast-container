@@ -1,0 +1,6 @@
+apiVersion: v2
+name: whisper-fast
+description: Run fabceolin/whisper-fast-container (faster-whisper transcription) Jobs on k3s.
+type: application
+version: 0.1.0
+appVersion: "gpu"

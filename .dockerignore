@@ -1,0 +1,15 @@
+.git
+.gitignore
+.DS_Store
+data/
+cache/
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.ogg
+*.opus
+*.flac

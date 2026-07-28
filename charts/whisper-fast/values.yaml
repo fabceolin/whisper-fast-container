@@ -1,0 +1,74 @@
+# Job-per-audio-file chart, same pattern as unlimited-ocr-container and
+# whisper-diarization-container: one Job per file, 1 GPU per Job. Reuses
+# whatever nvidia-device-plugin pool is already installed on the cluster --
+# no separate device plugin here, just a "nvidia.com/gpu" resource request.
+
+job:
+  enabled: true
+  ttlSecondsAfterFinished: 3600
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+
+image:
+  repository: ghcr.io/fabceolin/whisper-fast-container
+  tag: gpu
+  pullPolicy: IfNotPresent
+
+runtimeClassName: nvidia
+
+transcribe:
+  # Path *inside the container* under /data. Output (<name><ext>.txt, note the
+  # upstream script's convention: it APPENDS .txt rather than replacing the
+  # extension, e.g. meeting.m4a -> meeting.m4a.txt) is written next to it.
+  input: audio.wav
+  model: medium
+  # Empty/"auto" lets faster-whisper detect the language.
+  language: "pt"
+  beamSize: 5
+  vadMinSilenceMs: 500
+
+resources:
+  gpuCount: 1
+  gpuResourceName: "nvidia.com/gpu"
+  cpu: ""
+  memory: ""
+
+# Host directories on the k3s node (single-node cluster), mounted via hostPath.
+hostPaths:
+  # Read-write: holds the input file AND the <name><ext>.txt output written
+  # next to it.
+  data: /srv/whisper-fast/data
+  # Hugging Face model cache (faster-whisper downloads CTranslate2-converted
+  # Whisper models here), mounted at /root/.cache in the container -- avoids
+  # re-downloading on every Job run.
+  cache: /srv/whisper-fast/cache
+
+nodeSelector: {}
+tolerations: []
+
+# -----------------------------------------------------------------------------
+# HTTP API (own release, e.g. `helm install fast-api ./charts/whisper-fast
+# --set api.enabled=true --set job.enabled=false`). Accepts an audio/video file
+# over HTTP, creates a transcription Job per request (same shape as
+# templates/job.yaml), waits for it, and returns the transcript. Build the
+# image first:
+#   docker build -f api/Dockerfile -t whisper-fast-api:local .
+#   docker save whisper-fast-api:local | sudo k3s ctr images import -
+# -----------------------------------------------------------------------------
+api:
+  enabled: false
+  replicas: 1
+  image:
+    repository: whisper-fast-api
+    tag: local
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 80
+  # Optional shared secret; when set, callers must send header X-API-Key.
+  apiKey: ""
+  job:
+    ttlSecondsAfterFinished: 600
+    activeDeadlineSeconds: 3600
+    pollTimeoutSeconds: 3600
+  resources: {}

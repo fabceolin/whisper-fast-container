@@ -1,0 +1,17 @@
+{{- if .Values.job.enabled }}
+Transcription Job "{{ include "whisper-fast.jobName" . }}" submitted.
+
+Follow it:
+  kubectl logs -f job/{{ include "whisper-fast.jobName" . }}
+  kubectl get job {{ include "whisper-fast.jobName" . }}
+
+Output lands next to the input, under: {{ .Values.hostPaths.data }}
+  <name><ext>.txt  -- e.g. meeting.m4a -> meeting.m4a.txt
+{{- end }}
+{{- if .Values.api.enabled }}
+API deployed as Service "{{ .Release.Name }}-api" ({{ .Values.api.service.type }}, port {{ .Values.api.service.port }}).
+
+Try it:
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ .Release.Name }}-api {{ .Values.api.service.port }}:{{ .Values.api.service.port }}
+  curl -F file=@meeting.m4a "http://localhost:{{ .Values.api.service.port }}/v1/transcribe" -o meeting.txt
+{{- end }}
