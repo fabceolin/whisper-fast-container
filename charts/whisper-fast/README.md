@@ -60,9 +60,29 @@ Call it:
 
 ```bash
 kubectl port-forward -n whisper-fast svc/fast-api-api 8080:80 &
+
+# synchronous: blocks until the job finishes, returns the transcript directly
 curl -F file=@meeting.m4a "http://localhost:8080/v1/transcribe" -o meeting.txt
+
+# asynchronous: returns immediately with a request_id, poll for the result
+request_id=$(curl -s -F file=@meeting.m4a http://localhost:8080/v1/transcribe/async | jq -r .request_id)
+until curl -s -o meeting.txt -w '%{http_code}' "http://localhost:8080/v1/transcribe/async/$request_id" | grep -q 200; do sleep 5; done
 ```
+
+Use `/v1/transcribe/async` for anything that might run past a minute or two, or behind a proxy
+with a fixed connection timeout (e.g. Cloudflare's ~100s edge timeout on non-Enterprise plans) —
+the upload connection returns instantly and the job keeps running server-side regardless of
+whether anyone is polling. `GET /v1/transcribe/async/{request_id}` returns `202 {"status":
+"queued"}` while waiting on a free GPU, `202 {"status": "running"}` once actually processing, the
+transcript (`200`) once it's done, `502` if the job failed, `404` for an unknown/expired
+`request_id`. The result is consumed on read: the Job and its scratch data are cleaned up right
+after a successful `GET` returns it.
 
 `--set api.apiKey=<secret>` gates requests behind a required `X-API-Key` header. Query params
 (`model`, `language`, `beam_size`, `vad_min_silence_ms`) override the chart's `transcribe.*`
-defaults per request.
+defaults per request, on either endpoint flavor.
+
+On a cluster running a local registry mirror (see
+[unlimited-ocr-container's chart README](https://github.com/fabceolin/unlimited-ocr-container/blob/main/charts/unlimited-ocr/README.md#local-registry-mirror-this-cluster)
+for how `dev` sets this up), push the API image there instead of `k3s ctr images import` and add
+`--set api.image.repository=localhost:5000/whisper-fast-api`.
