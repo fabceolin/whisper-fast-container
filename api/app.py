@@ -61,8 +61,9 @@ def build_job(
     request_id: str, input_name: str, model: str, language: str, beam_size: int, vad_min_silence_ms: int
 ):
     args = ["--audio", f"/data/api-{request_id}/{input_name}", "--model", model, "--device", "cuda"]
-    if language and language != "auto":
-        args += ["--language", language]
+    # Always explicit: the worker's --language default is "pt", so omitting the flag for
+    # "auto"/empty silently forced Portuguese instead of letting faster-whisper detect it.
+    args += ["--language", language or "auto"]
     args += ["--beam-size", str(beam_size), "--vad-min-silence-ms", str(vad_min_silence_ms)]
 
     container = client.V1Container(
