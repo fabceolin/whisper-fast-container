@@ -1,9 +1,23 @@
 # whisper-fast-container
 
-Ready-to-run container image for [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
-transcription (CTranslate2-based, GPU) — transcription only, no speaker diarization. See
+Ready-to-run GPU container image for fast speech-to-text transcription — transcription only, no
+speaker diarization. See
 [whisper-diarization-container](https://github.com/fabceolin/whisper-diarization-container) for
-that.
+speaker diarization.
+
+Default ASR engine: **[CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)**
+(`cohere-transcribe-2.0`, 2B parameters, `bfloat16`, 14 languages including `pt` and `en`,
+auto language detection). Legacy [faster-whisper](https://github.com/SYSTRAN/faster-whisper) models
+(`large-v3`, `medium`, etc.) remain supported via `--model <whisper-model>`.
+
+Optional `--hotwords` correction supports three modes (`--hotwords-mode`):
+- `llm` (default): fast structured JSON replacement pass via an Ollama-compatible chat endpoint,
+  filtered by a phonetic-similarity guardrail and `hotwords_merge.py` (never deletes or rewrites
+  unrelated spans).
+- `acoustic`: second acoustic pass re-listening to the audio (`Qwen/Qwen3-ASR-1.7B-hf` for
+  non-Portuguese audio; `faster-whisper large-v3` for Portuguese) merged through
+  `hotwords_merge.py`.
+- `both`: cascaded `acoustic -> llm`, each stage guarded by `hotwords_merge.py`.
 
 ## Image
 
@@ -13,13 +27,13 @@ Published to GHCR from every commit to `main`:
 ghcr.io/fabceolin/whisper-fast-container:gpu
 ```
 
-GPU only, `linux/amd64`. Much lighter than the diarization image (~6GB vs ~18GB) since
-faster-whisper/CTranslate2 has no PyTorch dependency.
+GPU only, `linux/amd64` (CUDA 12.x, PyTorch + `transformers` 5.5 + `faster-whisper` + `qwen-asr`).
 
 ## Requirements
 
 - Docker with NVIDIA GPU support (NVIDIA Container Toolkit).
-- Any CUDA-capable GPU supported by CTranslate2 + cuDNN 9 (this image's base).
+- A CUDA-capable GPU with at least ~6 GB VRAM (`bfloat16` for Cohere Transcribe 2.0; Ampere/Turing+
+  recommended).
 
 ## Run
 
@@ -31,12 +45,31 @@ docker run --rm --gpus all \
   -v "$PWD/data:/data" \
   -v "$PWD/cache:/root/.cache" \
   ghcr.io/fabceolin/whisper-fast-container:gpu \
-  -a /data/meeting.m4a --model medium --language pt --device cuda
+  -a /data/meeting.m4a --model cohere-transcribe-2.0 --language auto --device cuda
+```
+
+With hotwords (or falling back to `faster-whisper`):
+
+```bash
+# Cohere 2.0 + acoustic hotwords pass (no Ollama required)
+docker run --rm --gpus all \
+  -v "$PWD/data:/data" \
+  -v "$PWD/cache:/root/.cache" \
+  ghcr.io/fabceolin/whisper-fast-container:gpu \
+  -a /data/meeting.m4a --language en \
+  --hotwords "Odalys, QuorvaTech, Tiberius" --hotwords-mode acoustic
+
+# Legacy faster-whisper fallback
+docker run --rm --gpus all \
+  -v "$PWD/data:/data" \
+  -v "$PWD/cache:/root/.cache" \
+  ghcr.io/fabceolin/whisper-fast-container:gpu \
+  -a /data/meeting.m4a --model large-v3 --language pt --device cuda
 ```
 
 Output is written **next to the input**, appending `.txt` to the full filename (not replacing the
-extension): `data/meeting.m4a.txt`. `data` must be read-write. `cache` persists the downloaded
-Hugging Face / CTranslate2 model across runs.
+extension): `data/meeting.m4a.txt`. `data` must be read-write. `cache` persists downloaded Hugging
+Face models across runs (loaded offline-first when cached).
 
 ## Run on Kubernetes (k3s)
 
@@ -48,9 +81,10 @@ this as a Job per file (1 GPU per Job) — same pattern as
 
 ```bash
 docker build -t whisper-fast-container:gpu .
+pytest tests/
 ```
 
 ## License
 
-MIT — see [LICENSE](LICENSE). faster-whisper and CTranslate2 are MIT licensed by their own
-authors.
+MIT — see [LICENSE](LICENSE). Cohere Transcribe 2.0 and Qwen3-ASR are Apache-2.0 licensed;
+faster-whisper and CTranslate2 are MIT licensed by their own authors.
