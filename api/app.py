@@ -28,14 +28,21 @@ GPU_RESOURCE_NAME = os.environ.get("FAST_GPU_RESOURCE_NAME", "nvidia.com/gpu")
 PRIORITY_CLASS = os.environ.get("FAST_PRIORITY_CLASS", "")
 HOST_DATA_DIR = os.environ["FAST_HOST_DATA_DIR"]
 HOST_CACHE_DIR = os.environ["FAST_HOST_CACHE_DIR"]
-DEFAULT_MODEL = os.environ.get("FAST_MODEL", "medium")
-DEFAULT_LANGUAGE = os.environ.get("FAST_LANGUAGE", "pt")
+DEFAULT_MODEL = os.environ.get("FAST_MODEL", "cohere-transcribe-2.0")
+DEFAULT_LANGUAGE = os.environ.get("FAST_LANGUAGE", "auto")
 DEFAULT_BEAM_SIZE = os.environ.get("FAST_BEAM_SIZE", "5")
+DEFAULT_BATCH_SIZE = os.environ.get("FAST_BATCH_SIZE", "8")
 DEFAULT_VAD_MIN_SILENCE_MS = os.environ.get("FAST_VAD_MIN_SILENCE_MS", "500")
+DEFAULT_HOTWORDS_MODE = os.environ.get("FAST_HOTWORDS_MODE", "llm")
+OLLAMA_URL = os.environ.get(
+    "FAST_OLLAMA_URL", "http://ollamamq.ollama.svc.cluster.local:11435/c/whisper/api/chat"
+)
+OLLAMA_MODEL = os.environ.get("FAST_OLLAMA_MODEL", "qwen3.6-35b-a3b-mtp:UD-IQ4_XS")
 JOB_TTL_SECONDS = int(os.environ.get("FAST_JOB_TTL_SECONDS", "600"))
 JOB_ACTIVE_DEADLINE = int(os.environ.get("FAST_JOB_ACTIVE_DEADLINE", "3600"))
 POLL_TIMEOUT_SECONDS = int(os.environ.get("FAST_POLL_TIMEOUT_SECONDS", "3600"))
 API_KEY = os.environ.get("FAST_API_KEY", "")
+HOTWORDS_MAX_CHARS = 2000
 
 DATA_DIR = Path("/data")
 
@@ -60,19 +67,39 @@ def check_api_key(x_api_key: Optional[str]):
 
 
 def build_job(
-    request_id: str, input_name: str, model: str, language: str, beam_size: int, vad_min_silence_ms: int
+    request_id: str,
+    input_name: str,
+    model: str,
+    language: str,
+    beam_size: int,
+    vad_min_silence_ms: int,
+    hotwords: str = "",
+    hotwords_mode: str = DEFAULT_HOTWORDS_MODE,
+    batch_size: int = int(DEFAULT_BATCH_SIZE),
 ):
     args = ["--audio", f"/data/api-{request_id}/{input_name}", "--model", model, "--device", "cuda"]
-    # Always explicit: the worker's --language default is "pt", so omitting the flag for
-    # "auto"/empty silently forced Portuguese instead of letting faster-whisper detect it.
+    # Always explicit: omitting --language would fall back to worker default instead of honoring caller choice.
     args += ["--language", language or "auto"]
-    args += ["--beam-size", str(beam_size), "--vad-min-silence-ms", str(vad_min_silence_ms)]
+    args += [
+        "--beam-size", str(beam_size),
+        "--batch-size", str(batch_size),
+        "--vad-min-silence-ms", str(vad_min_silence_ms),
+    ]
+    env = []
+    if hotwords.strip():
+        args.append(f"--hotwords={hotwords.strip()}")
+        args.append(f"--hotwords-mode={hotwords_mode}")
+        if OLLAMA_URL:
+            env.append(client.V1EnvVar(name="OLLAMA_URL", value=OLLAMA_URL))
+        if OLLAMA_MODEL:
+            env.append(client.V1EnvVar(name="OLLAMA_MODEL", value=OLLAMA_MODEL))
 
     container = client.V1Container(
         name="whisper-fast",
         image=IMAGE,
         image_pull_policy="IfNotPresent",
         args=args,
+        env=env or None,
         resources=client.V1ResourceRequirements(limits={GPU_RESOURCE_NAME: GPU_COUNT}),
         volume_mounts=[
             client.V1VolumeMount(name="data", mount_path="/data"),
@@ -164,7 +191,16 @@ def safe_ext(filename: Optional[str], default: str = ".wav") -> str:
     return ext
 
 
-def submit_job(file: UploadFile, model: str, language: str, beam_size: int, vad_min_silence_ms: int):
+def submit_job(
+    file: UploadFile,
+    model: str,
+    language: str,
+    beam_size: int,
+    vad_min_silence_ms: int,
+    hotwords: str = "",
+    hotwords_mode: str = DEFAULT_HOTWORDS_MODE,
+    batch_size: int = int(DEFAULT_BATCH_SIZE),
+):
     """Validate + persist the upload and create the K8s Job. Returns (request_id, job_name, work_dir)."""
     request_id = uuid.uuid4().hex[:12]
     work_dir = job_paths(request_id)
@@ -175,7 +211,17 @@ def submit_job(file: UploadFile, model: str, language: str, beam_size: int, vad_
         with (work_dir / input_name).open("wb") as f:
             shutil.copyfileobj(file.file, f)
 
-        job_manifest, job_name = build_job(request_id, input_name, model, language, beam_size, vad_min_silence_ms)
+        job_manifest, job_name = build_job(
+            request_id,
+            input_name,
+            model,
+            language,
+            beam_size,
+            vad_min_silence_ms,
+            hotwords=hotwords,
+            hotwords_mode=hotwords_mode,
+            batch_size=batch_size,
+        )
         batch_v1.create_namespaced_job(namespace=NAMESPACE, body=job_manifest)
     except Exception:
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -202,7 +248,10 @@ def transcribe(
     model: str = Query(DEFAULT_MODEL),
     language: str = Query(DEFAULT_LANGUAGE),
     beam_size: int = Query(int(DEFAULT_BEAM_SIZE), ge=1, le=10),
+    batch_size: int = Query(int(DEFAULT_BATCH_SIZE), ge=1, le=32),
     vad_min_silence_ms: int = Query(int(DEFAULT_VAD_MIN_SILENCE_MS), ge=0),
+    hotwords: str = Query("", max_length=HOTWORDS_MAX_CHARS),
+    hotwords_mode: str = Query(DEFAULT_HOTWORDS_MODE, pattern="^(llm|acoustic|both)$"),
     x_api_key: Optional[str] = Header(default=None),
 ):
     """Synchronous: blocks until the transcription job finishes and returns the
@@ -214,7 +263,9 @@ def transcribe(
     FAST_JOB_TTL_SECONDS) instead of being wiped, so `kubectl logs job/<name>`
     stays inspectable."""
     check_api_key(x_api_key)
-    request_id, job_name, work_dir = submit_job(file, model, language, beam_size, vad_min_silence_ms)
+    request_id, job_name, work_dir = submit_job(
+        file, model, language, beam_size, vad_min_silence_ms, hotwords, hotwords_mode, batch_size
+    )
 
     try:
         wait_for_job(job_name)
@@ -239,7 +290,10 @@ def transcribe_async_submit(
     model: str = Query(DEFAULT_MODEL),
     language: str = Query(DEFAULT_LANGUAGE),
     beam_size: int = Query(int(DEFAULT_BEAM_SIZE), ge=1, le=10),
+    batch_size: int = Query(int(DEFAULT_BATCH_SIZE), ge=1, le=32),
     vad_min_silence_ms: int = Query(int(DEFAULT_VAD_MIN_SILENCE_MS), ge=0),
+    hotwords: str = Query("", max_length=HOTWORDS_MAX_CHARS),
+    hotwords_mode: str = Query(DEFAULT_HOTWORDS_MODE, pattern="^(llm|acoustic|both)$"),
     x_api_key: Optional[str] = Header(default=None),
 ):
     """Asynchronous: creates the Job and returns immediately with a request_id.
@@ -247,7 +301,9 @@ def transcribe_async_submit(
     client- or proxy-side timeout on the upload connection since it never
     waits on the job."""
     check_api_key(x_api_key)
-    request_id, _job_name, _work_dir = submit_job(file, model, language, beam_size, vad_min_silence_ms)
+    request_id, _job_name, _work_dir = submit_job(
+        file, model, language, beam_size, vad_min_silence_ms, hotwords, hotwords_mode, batch_size
+    )
     return JSONResponse(
         {"request_id": request_id, "status": "queued", "result_url": f"/v1/transcribe/async/{request_id}"},
         status_code=202,

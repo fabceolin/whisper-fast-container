@@ -49,8 +49,16 @@ spec:
               value: {{ .Values.transcribe.language | quote }}
             - name: FAST_BEAM_SIZE
               value: "{{ .Values.transcribe.beamSize }}"
+            - name: FAST_BATCH_SIZE
+              value: "{{ .Values.transcribe.batchSize | default 8 }}"
             - name: FAST_VAD_MIN_SILENCE_MS
               value: "{{ .Values.transcribe.vadMinSilenceMs }}"
+            - name: FAST_HOTWORDS_MODE
+              value: {{ .Values.transcribe.hotwordsMode | default "llm" | quote }}
+            - name: FAST_OLLAMA_URL
+              value: {{ .Values.ollama.url | quote }}
+            - name: FAST_OLLAMA_MODEL
+              value: {{ .Values.ollama.model | quote }}
             - name: FAST_JOB_TTL_SECONDS
               value: "{{ .Values.api.job.ttlSecondsAfterFinished }}"
             - name: FAST_JOB_ACTIVE_DEADLINE

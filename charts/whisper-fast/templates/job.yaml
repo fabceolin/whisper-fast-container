@@ -48,8 +48,17 @@ spec:
             - cuda
             - --beam-size
             - "{{ .Values.transcribe.beamSize }}"
+            - --batch-size
+            - "{{ .Values.transcribe.batchSize | default 8 }}"
             - --vad-min-silence-ms
             - "{{ .Values.transcribe.vadMinSilenceMs }}"
+            - --hotwords-mode
+            - {{ .Values.transcribe.hotwordsMode | default "llm" | quote }}
+          env:
+            - name: OLLAMA_URL
+              value: {{ .Values.ollama.url | quote }}
+            - name: OLLAMA_MODEL
+              value: {{ .Values.ollama.model | quote }}
           resources:
             limits:
               {{ .Values.resources.gpuResourceName }}: "{{ .Values.resources.gpuCount }}"

@@ -21,11 +21,17 @@ transcribe:
   # upstream script's convention: it APPENDS .txt rather than replacing the
   # extension, e.g. meeting.m4a -> meeting.m4a.txt) is written next to it.
   input: audio.wav
-  model: medium
-  # Empty/"auto" lets faster-whisper detect the language.
-  language: "pt"
+  model: cohere-transcribe-2.0
+  # Empty/"auto" lets the model detect the language (pt/en/etc.).
+  language: "auto"
   beamSize: 5
+  batchSize: 8
   vadMinSilenceMs: 500
+  hotwordsMode: llm
+
+ollama:
+  url: "http://ollamamq.ollama.svc.cluster.local:11435/c/whisper/api/chat"
+  model: "qwen3.6-35b-a3b-mtp:UD-IQ4_XS"
 
 resources:
   gpuCount: 1
