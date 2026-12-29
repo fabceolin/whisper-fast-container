@@ -73,6 +73,14 @@ def decode_to_wav16k(audio_path: Path, wav_path: Path) -> None:
     )
 
 
+def _load_pretrained(cls, model_id: str, **kwargs):
+    """Load from local HF cache without hitting network (avoids 429 retries); download on cache miss."""
+    try:
+        return cls.from_pretrained(model_id, local_files_only=True, **kwargs)
+    except OSError:
+        return cls.from_pretrained(model_id, **kwargs)
+
+
 def transcribe_cohere(
     wav_path: Path,
     model_id: str,
@@ -91,8 +99,8 @@ def transcribe_cohere(
 
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     print(f"Loading model={model_id} device={device} dtype={dtype} ...", file=sys.stderr)
-    processor = AutoProcessor.from_pretrained(model_id)
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, dtype=dtype).to(device).eval()
+    processor = _load_pretrained(AutoProcessor, model_id)
+    model = _load_pretrained(AutoModelForSpeechSeq2Seq, model_id, dtype=dtype).to(device).eval()
 
     inputs = processor.apply_transcription_request(
         wav, language=language, transcript_mode=transcript_mode
@@ -189,8 +197,8 @@ def run_qwen3_acoustic_pass(
 
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     print(f"Loading acoustic hotwords pass model={model_id} ...", file=sys.stderr)
-    processor = AutoProcessor.from_pretrained(model_id)
-    model = AutoModelForMultimodalLM.from_pretrained(model_id, dtype=dtype).to(device).eval()
+    processor = _load_pretrained(AutoProcessor, model_id)
+    model = _load_pretrained(AutoModelForMultimodalLM, model_id, dtype=dtype).to(device).eval()
 
     prompt_str = f"Vocabulary: {hotwords}"
     out_texts: list[str] = []
